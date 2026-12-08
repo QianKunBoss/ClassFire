@@ -1,11 +1,10 @@
 import { requireAdmin, getSchoolIdFromRequest, verifyAdminPassword } from '../../utils/auth'
-import { useSchoolDb, getSchoolRawClient } from '../../database/db'
+import { getSchoolRawClient } from '../../database/db'
 
 // POST /api/admin/term-switch — 新学期切换（清空学校库数据）
 export default defineEventHandler(async (event) => {
   const admin = await requireAdmin(event)
   const schoolId = await getSchoolIdFromRequest(event)
-  const db = await useSchoolDb(event, schoolId)
   const client = await getSchoolRawClient(event, schoolId)
 
   const body = await readBody(event) as {
@@ -23,23 +22,21 @@ export default defineEventHandler(async (event) => {
     throw createError({ statusCode: 403, message: '密码错误' })
   }
 
-  await client.execute('BEGIN TRANSACTION')
-
   try {
-    if (!body.keepUsers) {
-      await client.execute('DELETE FROM users')
-      await client.execute(`DELETE FROM sqlite_sequence WHERE name = "users"`)
-    }
+    await client.transaction(async (tx) => {
+      if (!body.keepUsers) {
+        // users 的外键级联会一并清空 score_logs / seat_data
+        await tx.execute('DELETE FROM users')
+        await tx.execute('ALTER SEQUENCE users_id_seq RESTART WITH 1')
+      }
 
-    if (!body.keepRecords) {
-      await client.execute('DELETE FROM score_logs')
-      await client.execute(`DELETE FROM sqlite_sequence WHERE name = "score_logs"`)
-    }
-
-    await client.execute('COMMIT')
+      if (!body.keepRecords) {
+        await tx.execute('DELETE FROM score_logs')
+        await tx.execute('ALTER SEQUENCE score_logs_id_seq RESTART WITH 1')
+      }
+    })
     return { success: true, message: '新学期切换成功' }
-  } catch (e) {
-    await client.execute('ROLLBACK')
+  } catch {
     throw createError({ statusCode: 500, message: '操作失败' })
   }
 })

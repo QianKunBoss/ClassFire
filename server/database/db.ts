@@ -1,42 +1,314 @@
-import { createClient } from '@libsql/client'
-import { drizzle } from 'drizzle-orm/libsql'
+import pg from 'pg'
+import { drizzle } from 'drizzle-orm/node-postgres'
 import { createError } from 'h3'
 import * as mainSchema from './schema.main'
 import * as schoolSchema from './schema.school'
-import path from 'path'
-import fs from 'fs'
+import { MAIN_DDL, SCHOOL_DDL, runDdl } from './ddl'
 
-// ===== 主库（单例）=====
-let _mainDb: ReturnType<typeof drizzle> | null = null
-let _mainClient: ReturnType<typeof createClient> | null = null
-
-function getMainClient() {
-  if (_mainClient) return _mainClient
-  const dbPath = path.join(process.cwd(), 'data', 'classfire.db')
-  const dataDir = path.dirname(dbPath)
-  if (!fs.existsSync(dataDir)) fs.mkdirSync(dataDir, { recursive: true })
-  _mainClient = createClient({ url: `file:${dbPath}` })
-  // PRAGMA 在 init.ts 中显式 await，这里 fire-and-forget 作为备选
-  _mainClient.execute('PRAGMA journal_mode = WAL')
-  _mainClient.execute('PRAGMA foreign_keys = ON')
-  return _mainClient
+// ===== 连接配置（全部走环境变量，禁止硬编码口令）=====
+function baseConfig() {
+  return {
+    host: process.env.PGHOST || '127.0.0.1',
+    port: Number(process.env.PGPORT || 5432),
+    user: process.env.PGUSER || 'postgres',
+    password: process.env.PGPASSWORD || '',
+    ssl: process.env.PGSSL === '1' ? { rejectUnauthorized: false } : undefined,
+    max: Number(process.env.PG_POOL_MAX || 8),
+    idleTimeoutMillis: 30_000,
+    connectionTimeoutMillis: 10_000,
+  }
 }
+
+/** 主库名（默认 classfire） */
+export function mainDatabaseName(): string {
+  return process.env.PG_DATABASE || 'classfire'
+}
+
+/** 学校库名：一租户一库 */
+export function schoolDatabaseName(schoolId: number): string {
+  return `${mainDatabaseName()}_school_${schoolId}`
+}
+
+// bigint(20) / numeric(1700) 默认返回字符串，业务代码按数字处理（count(*) 等）
+pg.types.setTypeParser(20, (v: string) => Number(v))
+pg.types.setTypeParser(1700, (v: string) => Number(v))
+
+// ===== 连接池缓存 =====
+const pools = new Map<string, pg.Pool>()
+const ensuredDatabases = new Set<string>()
+const ensuredSchemas = new Set<string>()
+
+export function getPool(database: string): pg.Pool {
+  const cached = pools.get(database)
+  if (cached) return cached
+  const pool = new pg.Pool({ ...baseConfig(), database })
+  pool.on('error', (err) => {
+    console.error(`[ClassFire][pg:${database}] idle client error:`, err.message)
+  })
+  pools.set(database, pool)
+  return pool
+}
+
+export async function closeAllPools() {
+  for (const [name, pool] of pools) {
+    try { await pool.end() } catch { /* ignore */ }
+    pools.delete(name)
+  }
+}
+
+// ===== 原生 SQL 兼容层 =====
+// 现有业务代码大量使用 libsql 风格的 client.execute({ sql, args }) 与 `?` 占位符。
+// 这里做一层薄适配：`?` → `$n`，并保持 { rows, rowsAffected } 返回结构。
+
+/** 把 SQLite 的 `?` 占位符转成 PG 的 `$n`（跳过字符串/标识符/注释内部） */
+export function toPgSql(sql: string): string {
+  let out = ''
+  let i = 0
+  let n = 0
+  let word = ''
+  let state: 'normal' | 'sq' | 'dq' | 'line' | 'block' = 'normal'
+
+  const flushWord = () => {
+    if (!word) return
+    // SQLite 的 LIKE 默认大小写不敏感，PG 的 LIKE 区分大小写；统一改为 ILIKE 保持一致
+    out += /^like$/i.test(word) ? 'ILIKE' : word
+    word = ''
+  }
+
+  while (i < sql.length) {
+    const ch = sql[i]
+    const nx = sql[i + 1]
+
+    if (state === 'sq') {
+      out += ch
+      if (ch === "'") {
+        if (nx === "'") { out += nx; i += 2; continue }
+        state = 'normal'
+      }
+      i++
+      continue
+    }
+    if (state === 'dq') {
+      out += ch
+      if (ch === '"') state = 'normal'
+      i++
+      continue
+    }
+    if (state === 'line') {
+      out += ch
+      if (ch === '\n') state = 'normal'
+      i++
+      continue
+    }
+    if (state === 'block') {
+      out += ch
+      if (ch === '*' && nx === '/') { out += '/'; i += 2; state = 'normal'; continue }
+      i++
+      continue
+    }
+
+    if (ch === "'") { flushWord(); state = 'sq'; out += ch; i++; continue }
+    if (ch === '"') { flushWord(); state = 'dq'; out += ch; i++; continue }
+    if (ch === '-' && nx === '-') { flushWord(); state = 'line'; out += '--'; i += 2; continue }
+    if (ch === '/' && nx === '*') { flushWord(); state = 'block'; out += '/*'; i += 2; continue }
+    if (ch === '?') { flushWord(); n++; out += `$${n}`; i++; continue }
+    if (/[A-Za-z_]/.test(ch)) { word += ch; i++; continue }
+    if (word) flushWord()
+    out += ch
+    i++
+  }
+  flushWord()
+  return out
+}
+
+export interface ExecResult { rows: any[]; rowsAffected: number }
+
+export interface RawClient {
+  /** 兼容 libsql：execute(sql, args) 与 execute({ sql, args }) 两种写法 */
+  execute(arg: string | { sql: string; args?: any[] }, args?: any[]): Promise<ExecResult>
+  /** 直接取多行（便捷方法） */
+  query<T = any>(sql: string, args?: any[]): Promise<T[]>
+  transaction<T>(fn: (tx: RawClient) => Promise<T>): Promise<T>
+  close(): Promise<void>
+  readonly driver: 'postgres'
+}
+
+type Queryable = { query: (text: string, values?: any[]) => Promise<any> }
+
+function makeClient(executor: Queryable, release?: () => void): RawClient {
+  const run = async (
+    arg: string | { sql: string; args?: any[] },
+    extraArgs?: any[],
+  ): Promise<ExecResult> => {
+    const raw = typeof arg === 'string' ? arg : arg.sql
+    const values = typeof arg === 'string' ? (extraArgs || []) : (arg.args || [])
+    const res = await executor.query(toPgSql(raw), values)
+    return { rows: res.rows || [], rowsAffected: res.rowCount ?? 0 }
+  }
+
+  return {
+    driver: 'postgres',
+    execute: run,
+    async query<T = any>(sql: string, args: any[] = []) {
+      return (await run({ sql, args })).rows as T[]
+    },
+    async transaction<T>(fn: (tx: RawClient) => Promise<T>) {
+      // 池上的 client 不支持嵌套事务：进入事务时换用专用连接
+      const pool = executor as unknown as pg.Pool
+      if (typeof (pool as any).connect !== 'function') {
+        throw new Error('transaction() 只能在连接池上开启')
+      }
+      const conn = await pool.connect()
+      try {
+        await conn.query('BEGIN')
+        const result = await fn(makeClient(conn))
+        await conn.query('COMMIT')
+        return result
+      } catch (err) {
+        try { await conn.query('ROLLBACK') } catch { /* ignore */ }
+        throw err
+      } finally {
+        conn.release()
+      }
+    },
+    async close() {
+      // 共享连接池不随请求关闭；仅释放事务连接（如果有）
+      if (release) release()
+    },
+  }
+}
+
+const compatCache = new Map<string, RawClient>()
+
+function compatFor(database: string): RawClient {
+  const cached = compatCache.get(database)
+  if (cached) return cached
+  const client = makeClient(getPool(database))
+  compatCache.set(database, client)
+  return client
+}
+
+// ===== 建库 / 建表 =====
+async function ensureDatabase(database: string) {
+  if (ensuredDatabases.has(database)) return
+  const admin = new pg.Client({ ...baseConfig(), database: 'postgres' })
+  await admin.connect()
+  try {
+    const exists = await admin.query('SELECT 1 FROM pg_database WHERE datname = $1', [database])
+    if (!exists.rowCount) {
+      if (!/^[A-Za-z0-9_]+$/.test(database)) {
+        throw new Error(`非法数据库名：${database}`)
+      }
+      await admin.query(`CREATE DATABASE "${database}"`)
+      console.log(`[ClassFire][pg] 已创建数据库 ${database}`)
+    }
+  } finally {
+    await admin.end()
+  }
+  ensuredDatabases.add(database)
+}
+
+async function ensureSchema(database: string, ddl: string[]) {
+  const key = `${database}::${ddl.length}`
+  if (ensuredSchemas.has(key)) return
+  await ensureDatabase(database)
+  await runDdl(compatFor(database), ddl)
+  ensuredSchemas.add(key)
+}
+
+export async function ensureMainSchema() {
+  await ensureSchema(mainDatabaseName(), MAIN_DDL)
+}
+
+export async function ensureSchoolSchema(schoolId: number) {
+  await ensureSchema(schoolDatabaseName(schoolId), SCHOOL_DDL)
+}
+
+/** 物理删除某个学校的数据库（对应旧版删除 .db 文件） */
+export async function dropSchoolDatabase(schoolId: number) {
+  const name = schoolDatabaseName(schoolId)
+  const admin = new pg.Client({ ...baseConfig(), database: 'postgres' })
+  await admin.connect()
+  try {
+    // WITH (FORCE) 会断开残留连接（PG 13+）
+    await admin.query(`DROP DATABASE IF EXISTS "${name}" WITH (FORCE)`)
+  } finally {
+    await admin.end()
+  }
+  ensuredDatabases.delete(name)
+  ensuredSchemas.delete(`${name}::${SCHOOL_DDL.length}`)
+  const pool = pools.get(name)
+  if (pool) {
+    try { await pool.end() } catch { /* ignore */ }
+    pools.delete(name)
+  }
+  compatCache.delete(name)
+  console.log(`[ClassFire][pg] 已删除学校数据库 ${name}`)
+}
+
+// ===== Drizzle 方言兼容层 =====
+// 历史代码大量使用 SQLite 方言的 .get() / .all()（PG 方言没有这两个方法）。
+// 这里在 QueryBuilder 原型上补一份等价实现，避免改动 200+ 处调用点。
+function installSqliteCompat(db: any, sampleTable: any) {
+  const protos = new Set<any>()
+  const add = (builder: any) => {
+    if (!builder) return
+    const p = Object.getPrototypeOf(builder)
+    if (p) protos.add(p)
+  }
+
+  try { add(db.select().from(sampleTable)) } catch { /* ignore */ }
+  try { add(db.insert(sampleTable).values({} as any)) } catch { /* ignore */ }
+  try { add(db.insert(sampleTable).values({} as any).returning()) } catch { /* ignore */ }
+  try { add(db.update(sampleTable).set({} as any)) } catch { /* ignore */ }
+  try { add(db.delete(sampleTable)) } catch { /* ignore */ }
+
+  for (const proto of protos) {
+    if ((proto as any).__cfCompat) continue
+    Object.defineProperty(proto, '__cfCompat', { value: true, configurable: true })
+
+    Object.defineProperty(proto, 'all', {
+      configurable: true,
+      writable: true,
+      value: async function () {
+        return await this.execute()
+      },
+    })
+
+    Object.defineProperty(proto, 'get', {
+      configurable: true,
+      writable: true,
+      value: async function () {
+        const limited = typeof this.limit === 'function' ? this.limit(1) : this
+        const rows = await limited.execute()
+        return Array.isArray(rows) ? rows[0] : rows
+      },
+    })
+  }
+
+  return db
+}
+
+// ===== 主库 =====
+let _mainDb: any = null
 
 export function useMainDb() {
   if (_mainDb) return _mainDb
-  getMainClient() // 确保 client 已初始化
-  _mainDb = drizzle(_mainClient!, { schema: mainSchema })
+  _mainDb = installSqliteCompat(
+    drizzle(getPool(mainDatabaseName()), { schema: mainSchema }),
+    mainSchema.schools,
+  )
   return _mainDb
 }
 
-/** 暴露底层 client，供初始化脚本执行原始 SQL */
-export function getMainRawClient() {
-  return getMainClient()
+/** 主库原始 client（兼容 libsql 调用形态） */
+export function getMainRawClient(): RawClient {
+  return compatFor(mainDatabaseName())
 }
 
 /**
  * 兼容旧代码：指向 useMainDb()
- * ⚠️ 仅用于尚未迁移到多数据库的旧 API，新代码请直接用 useMainDb() / useSchoolDb()
+ * @deprecated 新代码请用 useMainDb() / useSchoolDb()
  */
 export function useDb() {
   console.warn('[ClassFire] useDb() 已废弃，请迁移到 useMainDb() / useSchoolDb()')
@@ -45,12 +317,7 @@ export function useDb() {
 
 /**
  * 【安全】校验学校在主库 schools 表中真实存在。
- *
- * useSchoolDb 对不存在的 .db 文件会自动建库，这原本是为兼容旧版迁移。
- * 但由于 schoolId 可由超级管理员通过 ?schoolId= 任意指定，
- * 传入一个不存在的数字就会在 data/schools/ 下凭空生成一个空库（"幽灵库"），
- * 造成磁盘垃圾、统计口径混乱，也让越权探测无法被察觉。
- * 因此建库前必须确认主库中确有该学校记录。
+ * 防止超管传入任意 schoolId 时凭空建出"幽灵库"。
  */
 async function assertSchoolExists(schoolId: number) {
   if (!Number.isInteger(schoolId) || schoolId <= 0) {
@@ -58,249 +325,74 @@ async function assertSchoolExists(schoolId: number) {
   }
 
   try {
-    const result = await getMainClient().execute({
-      sql: 'SELECT id FROM schools WHERE id = ? LIMIT 1',
-      args: [schoolId],
-    })
-    if (result.rows.length === 0) {
+    const rows = await compatFor(mainDatabaseName()).query('SELECT id FROM schools WHERE id = $1 LIMIT 1', [schoolId])
+    if (rows.length === 0) {
       throw createError({ statusCode: 404, message: `学校不存在（schoolId=${schoolId}）` })
     }
   } catch (e: any) {
-    // 主库首次启动尚未建表时放行，交由 initDatabase 流程处理
-    if (typeof e?.message === 'string' && e.message.includes('no such table')) return
+    // 主库尚未建表（首次启动）时放行，交由 initDatabase 流程处理
+    if (e?.code === '42P01' || e?.message?.includes('does not exist')) return
     throw e
   }
 }
 
-// ===== 学校库（per-request 缓存）=====
-// TODO: useSchoolDb 中的 PRAGMA 未 await，理想情况下应改为 async
-// 当前依赖 libsql 操作序列化保证 PRAGMA 在查询前执行
+// ===== 学校库 =====
 export async function useSchoolDb(event: any, schoolId: number) {
   const key = `_schoolDb_${schoolId}`
   if (event.context[key]) return event.context[key]
 
-  const dbDir = path.join(process.cwd(), 'data', 'schools')
-  if (!fs.existsSync(dbDir)) fs.mkdirSync(dbDir, { recursive: true })
+  await assertSchoolExists(schoolId)
+  await ensureSchoolSchema(schoolId)
 
-  const dbPath = path.join(dbDir, `${schoolId}.db`)
-  // 数据库文件不存在时自动创建（兼容旧版迁移、手动添加学校等场景）
-  // 但必须先确认主库中确有该学校，避免生成"幽灵库"
-  if (!fs.existsSync(dbPath)) {
-    await assertSchoolExists(schoolId)
-    const { createSchoolDb } = await import('../utils/create-school-db')
-    await createSchoolDb(schoolId)
-  }
-
-  const client = createClient({ url: `file:${dbPath}` })
-  client.execute('PRAGMA journal_mode = WAL')
-  client.execute('PRAGMA foreign_keys = ON')
-
-  // 迁移：为 seat_layout_config 表添加 class_id 列（如果存在旧表）
-  await migrateSchoolDb(client, schoolId)
-
-  const db = drizzle(client, { schema: schoolSchema })
+  const db = installSqliteCompat(
+    drizzle(getPool(schoolDatabaseName(schoolId)), { schema: schoolSchema }),
+    schoolSchema.grades,
+  )
   event.context[key] = db
-  // 同时缓存 client，供需要 raw SQL 的场景使用
-  event.context[`_schoolClient_${schoolId}`] = client
+  event.context[`_schoolClient_${schoolId}`] = compatFor(schoolDatabaseName(schoolId))
   return db
 }
 
-/** 获取学校库原始 client（用于 raw SQL / JOIN 查询） */
-export async function getSchoolRawClient(event: any, schoolId: number): Promise<ReturnType<typeof createClient>> {
+/** 学校库原始 client（raw SQL / JOIN 场景） */
+export async function getSchoolRawClient(event: any, schoolId: number): Promise<RawClient> {
   const key = `_schoolClient_${schoolId}`
   if (!event.context[key]) {
-    // 确保 useSchoolDb 已调用（会初始化 client）
     await useSchoolDb(event, schoolId)
   }
   return event.context[key]
 }
 
 /**
- * 学校库迁移：为 seat_layout_config 表添加 class_id 列
- * 旧版表结构没有 class_id，需要重建表
+ * 兼容旧签名：历史上用于按需执行 schema 迁移。
+ * PG 下建表统一由 ensureSchoolSchema 幂等完成，这里保留空实现避免调用方报错。
  */
-export async function migrateSchoolDb(client: any, schoolId: number) {
-  try {
-    // ===== 迁移 seat_layout_config：添加 class_id 列 =====
-    try {
-      const result = await client.execute('PRAGMA table_info(seat_layout_config)')
-      const columns = result.rows as any[]
-      const hasClassId = columns.some((r: any) => r.name === 'class_id')
-      if (!hasClassId) {
-        // 1. 关闭外键检查
-        await client.execute('PRAGMA foreign_keys = OFF')
-
-        // 2. 重命名旧表
-        await client.execute('ALTER TABLE seat_layout_config RENAME TO seat_layout_config_old')
-
-        // 3. 创建新表（有 class_id）
-        await client.execute(`CREATE TABLE seat_layout_config (
-          id INTEGER PRIMARY KEY AUTOINCREMENT,
-          class_id INTEGER NOT NULL UNIQUE REFERENCES classes(id) ON DELETE CASCADE,
-          group_count INTEGER NOT NULL DEFAULT 4,
-          rows_per_group INTEGER NOT NULL DEFAULT 3,
-          cols_per_group INTEGER NOT NULL DEFAULT 3,
-          has_aisle INTEGER NOT NULL DEFAULT 0
-        )`)
-
-        // 4. 迁移数据（旧数据没有 class_id，取第一个班级作为默认）
-        const firstClass = await client.execute('SELECT id FROM classes LIMIT 1')
-        if ((firstClass.rows as any[]).length > 0) {
-          const defaultClassId = (firstClass.rows as any[])[0].id
-          await client.execute(`INSERT INTO seat_layout_config (id, class_id, group_count, rows_per_group, cols_per_group, has_aisle)
-            SELECT id, ${defaultClassId}, group_count, rows_per_group, cols_per_group, has_aisle FROM seat_layout_config_old`)
-        }
-
-        // 5. 删除旧表
-        await client.execute('DROP TABLE seat_layout_config_old')
-
-        // 6. 重新打开外键检查
-        await client.execute('PRAGMA foreign_keys = ON')
-
-        console.log(`[ClassFire] school ${schoolId} seat_layout_config 表迁移完成：添加 class_id 列`)
-      }
-    } catch (e: any) {
-      if (!e.message?.includes('no such table')) {
-        console.error(`[ClassFire] school ${schoolId} seat_layout_config 迁移失败:`, e.message)
-      }
-    }
-
-    // ===== 迁移 seat_data：补充 class_id / created_at / updated_at 列 =====
-    try {
-      const result = await client.execute('PRAGMA table_info(seat_data)')
-      const columns = result.rows as any[]
-      const colNames = columns.map((r: any) => r.name)
-
-      // 添加 class_id 列（旧表没有）
-      const needsClassIdBackfill = !colNames.includes('class_id')
-      if (needsClassIdBackfill) {
-        await client.execute('ALTER TABLE seat_data ADD COLUMN class_id INTEGER REFERENCES classes(id) ON DELETE CASCADE')
-        console.log(`[ClassFire] school ${schoolId} seat_data 表迁移完成：添加 class_id 列`)
-      }
-
-      // 回填 class_id（通过 user_id 关联 users 表获取班级）
-      // 必须在 ADD COLUMN 之后执行，且只执行一次
-      if (needsClassIdBackfill || colNames.includes('class_id')) {
-        // 先通过 user_id 关联更新
-        await client.execute(`UPDATE seat_data
-          SET class_id = (SELECT u.class_id FROM users u WHERE u.id = seat_data.user_id)
-          WHERE user_id IS NOT NULL AND class_id IS NULL`)
-        // 剩余 NULL 行（空座位）取第一个班级
-        const firstClass = await client.execute('SELECT id FROM classes LIMIT 1')
-        if ((firstClass.rows as any[]).length > 0) {
-          const defaultClassId = (firstClass.rows as any[])[0].id
-          await client.execute(`UPDATE seat_data SET class_id = ${defaultClassId} WHERE class_id IS NULL`)
-        }
-        if (needsClassIdBackfill) {
-          console.log(`[ClassFire] school ${schoolId} seat_data 表 class_id 回填完成`)
-        }
-      }
-
-      // 添加 created_at 列
-      if (!colNames.includes('created_at')) {
-        await client.execute(`ALTER TABLE seat_data ADD COLUMN created_at TEXT NOT NULL DEFAULT '${new Date().toISOString()}'`)
-        console.log(`[ClassFire] school ${schoolId} seat_data 表迁移完成：添加 created_at 列`)
-      }
-
-      // 添加 updated_at 列
-      if (!colNames.includes('updated_at')) {
-        await client.execute(`ALTER TABLE seat_data ADD COLUMN updated_at TEXT NOT NULL DEFAULT '${new Date().toISOString()}'`)
-        console.log(`[ClassFire] school ${schoolId} seat_data 表迁移完成：添加 updated_at 列`)
-      }
-    } catch (e: any) {
-      if (!e.message?.includes('no such table')) {
-        console.error(`[ClassFire] school ${schoolId} seat_data 迁移失败:`, e.message)
-      }
-    }
-
-    // ===== 迁移 users：添加 email / email_bound_at 列 + 邮箱唯一索引 =====
-    try {
-      const userResult = await client.execute('PRAGMA table_info(users)')
-      const userCols = (userResult.rows as any[]).map((r: any) => r.name)
-      if (!userCols.includes('email')) {
-        await client.execute('ALTER TABLE users ADD COLUMN email TEXT')
-        console.log(`[ClassFire] school ${schoolId} users 表迁移完成：添加 email 列`)
-      }
-      if (!userCols.includes('email_bound_at')) {
-        await client.execute('ALTER TABLE users ADD COLUMN email_bound_at TEXT')
-        console.log(`[ClassFire] school ${schoolId} users 表迁移完成：添加 email_bound_at 列`)
-      }
-      // 唯一索引（允许多个 NULL，仅约束非空值）
-      await client.execute('CREATE UNIQUE INDEX IF NOT EXISTS users_email_unq ON users(email)')
-      // 账号状态列（0=正常，1=禁用）
-      if (!userCols.includes('disabled')) {
-        await client.execute('ALTER TABLE users ADD COLUMN disabled INTEGER NOT NULL DEFAULT 0')
-        console.log(`[ClassFire] school ${schoolId} users 表迁移完成：添加 disabled 列`)
-      }
-      // 强制改密标志（1=使用默认/重置密码登录，需强制改密）
-      if (!userCols.includes('must_change_password')) {
-        await client.execute('ALTER TABLE users ADD COLUMN must_change_password INTEGER NOT NULL DEFAULT 0')
-        console.log(`[ClassFire] school ${schoolId} users 表迁移完成：添加 must_change_password 列`)
-      }
-    } catch (e: any) {
-      console.error(`[ClassFire] school ${schoolId} users email 迁移失败:`, e.message)
-    }
-
-    // ===== 外部开放 API：幂等键表（新表，CREATE IF NOT EXISTS 天然幂等）=====
-    try {
-      await client.execute(`CREATE TABLE IF NOT EXISTS api_idempotency (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        token_id INTEGER NOT NULL,
-        key TEXT NOT NULL,
-        endpoint TEXT NOT NULL,
-        response_json TEXT NOT NULL,
-        created_at TEXT NOT NULL DEFAULT (datetime('now'))
-      )`)
-      await client.execute('CREATE UNIQUE INDEX IF NOT EXISTS api_idempotency_token_key_unq ON api_idempotency(token_id, key)')
-    } catch (e: any) {
-      console.error(`[ClassFire] school ${schoolId} api_idempotency 建表失败:`, e.message)
-    }
-  } catch (e: any) {
-    console.error(`[ClassFire] school ${schoolId} 迁移失败:`, e.message)
-  }
+export async function migrateSchoolDb(_client: any, _schoolId: number) {
+  // no-op
 }
 
 /**
- * 启动期全量迁移所有学校库（data/schools/*.db）。
- *
- * 背景：migrateSchoolDb 原本只在 useSchoolDb(event, schoolId) 被调用时才针对
- * 单个学校库执行（懒迁移）。这导致升级代码后、长时间未被访问的学校库会一直停留
- * 在旧 schema（例如本项目新增的 users.must_change_password、api_idempotency 表），
- * 首次访问对应学校时才临时补齐，期间相关查询可能报 "no such column"。
- *
- * 此函数在服务启动、主库 initDatabase() 之后调用一次，扫描磁盘上所有学校库文件，
- * 逐个跑一遍 migrateSchoolDb，保证所有库在对外服务前已是最新结构。
- * 单库失败不影响其它库，也不阻断启动。
+ * 启动期确保所有学校库就绪（建库 + 建表）。
+ * 学校列表以主库 schools 表为准，不再扫描磁盘文件。
  */
 export async function migrateAllSchoolDbs() {
-  const dbDir = path.join(process.cwd(), 'data', 'schools')
-  if (!fs.existsSync(dbDir)) return
-
-  const files = fs.readdirSync(dbDir).filter((f) => /^(\d+)\.db$/.test(f))
-  if (files.length === 0) {
-    console.log('[ClassFire] 未发现学校库，跳过全量迁移')
+  let schools: { id: number }[] = []
+  try {
+    schools = await compatFor(mainDatabaseName()).query<{ id: number }>('SELECT id FROM schools')
+  } catch (e: any) {
+    console.warn('[ClassFire][pg] 读取学校列表失败，跳过学校库初始化:', e?.message || e)
     return
   }
 
   let ok = 0
   let fail = 0
-  for (const f of files) {
-    const schoolId = parseInt(f.replace(/\.db$/, ''), 10)
-    const dbPath = path.join(dbDir, f)
+  for (const s of schools) {
     try {
-      const client = createClient({ url: `file:${dbPath}` })
-      try {
-        await client.execute('PRAGMA journal_mode = WAL')
-        await client.execute('PRAGMA foreign_keys = ON')
-        await migrateSchoolDb(client, schoolId)
-        ok++
-      } finally {
-        await client.close()
-      }
+      await ensureSchoolSchema(Number(s.id))
+      ok++
     } catch (e: any) {
       fail++
-      console.error(`[ClassFire] 启动迁移学校库 ${schoolId} 失败:`, e?.message || e)
+      console.error(`[ClassFire][pg] 学校库 ${s.id} 初始化失败:`, e?.message || e)
     }
   }
-  console.log(`[ClassFire] 学校库全量迁移完成：成功 ${ok}，失败 ${fail}`)
+  console.log(`[ClassFire][pg] 学校库就绪：成功 ${ok}，失败 ${fail}`)
 }

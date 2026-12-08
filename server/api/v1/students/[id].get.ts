@@ -34,7 +34,7 @@ export default defineApiV1Handler(async (event) => {
       LEFT JOIN grades g ON c.grade_id = g.id
       LEFT JOIN score_logs sl ON u.id = sl.user_id
       WHERE u.id = ?
-      GROUP BY u.id`,
+      GROUP BY u.id, c.name, c.grade_id, g.name`,
     args: [id],
   })
 

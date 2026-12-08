@@ -114,7 +114,7 @@ export default defineEventHandler(async (event) => {
   for (const sc of schoolList) {
     const client = await getSchoolRawClient(event, sc.id)
     const res = await client.execute(
-      `SELECT date(created_at) as d, count(*) as c FROM score_logs WHERE created_at >= ? GROUP BY d`,
+      `SELECT substr(created_at, 1, 10) as d, count(*) as c FROM score_logs WHERE created_at >= ? GROUP BY d`,
       [since.toISOString().slice(0, 10)],
     )
     for (const r of res.rows as any[]) {

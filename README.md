@@ -1,4 +1,4 @@
-# ClassFire v0.3.2
+# ClassFire v0.3.3
 
 <div align="center">
 
@@ -10,7 +10,7 @@
 
 > 完全重构版本
 
-基于 Nuxt 4 + Vue 3 + TypeScript + Drizzle ORM + SQLite 的现代化班级操行分管理系统。支持多校分级管理、四级权限架构、实时积分追踪、可视化座位表等功能。
+基于 Nuxt 4 + Vue 3 + TypeScript + Drizzle ORM + PostgreSQL 的现代化班级操行分管理系统。支持多校分级管理、四级权限架构、实时积分追踪、可视化座位表等功能。
 
 > **关于项目名**：本项目原名 CSMS（ClassScoreManageSystem），v0.3.2 起更名为 **ClassFire**。命名含义、代码内标识符变更与升级迁移步骤见下方「项目更名说明」章节。
 
@@ -18,6 +18,7 @@
 
 - 🌐 [ClassFire 官网](https://classfire.tianrld.top) — 官方维护网站
 - 📚 [ClassFire 文档站](https://docs.classfire.tianrld.top) — 外部开放 API（v1）、内部 API 等全部接口文档
+- 🚀 [v0.3.3 发布说明](docs/RELEASE-NOTES-v0.3.3.md) — 数据库迁移到 PostgreSQL、组织视图双模式与进入组织审计
 - 🚀 [v0.3.2 发布说明](docs/RELEASE-NOTES-v0.3.2.md) — 完全重构版本的功能全景（全部模块、数据模型、接口规模、安全基线、部署与升级说明）
 
 ---
@@ -62,7 +63,7 @@ v0.3.2 起，项目由 **CSMS（ClassScoreManageSystem）** 正式更名为 **Cl
 v0.3.0 是 ClassFire 的一次**完全重构**，从 PHP + jQuery 的传统架构全面升级为现代化的 Nuxt 全栈框架：
 
 - **技术栈升级**：PHP → Nuxt 4 + Vue 3 + TypeScript
-- **数据库层**：原生 SQL → Drizzle ORM + SQLite
+- **数据库层**：原生 SQL → Drizzle ORM + PostgreSQL
 - **前端架构**：多页面 PHP → SPA 单页应用 + 服务端渲染
 - **权限体系**：单班级管理员 → 四级权限分级管理
 - **部署方式**：Web 服务器 + PHP → 一键 `npm run dev` / `npm run build`
@@ -174,7 +175,7 @@ v0.3.0 是 ClassFire 的一次**完全重构**，从 PHP + jQuery 的传统架�
 | 📈 平均分/最高分/最低分                                      | ✅                     | v0.2.3          |
 | 👥 多管理员账号                                           | ✅                     | v0.2.3          |
 | 🔗 全局 API 接口                                        | ✅                     | v0.2.4          |
-| 💾 SQLite 数据库支持                                     | ✅                     | v0.2.4          |
+| 💾 PostgreSQL 数据库支持                                  | ✅                     | v0.3.3          |
 | 🎨 个性化定制                                            | ✅                     | v0.2.4          |
 | 🔐 独立登录页面                                           | ✅                     | v0.2.4          |
 | 💾 数据库在线备份                                          | ✅                     | v0.2.4          |
@@ -576,7 +577,18 @@ A: 拉取最新代码后，运行 `npm install` 更新依赖，然后运行 `npm
 
 ## 📌 更新日志
 
-### v0.3.2（当前版本）
+### v0.3.3（当前版本）
+
+- ✅ **数据库迁移到 PostgreSQL**：整体从 SQLite（libsql）切换到 PostgreSQL，保留「一租户一库」结构（主库 + 每校一个库），新增兼容层使既有查询无需改写
+- ✅ **组织视图双模式**：概览页新增「组织结构 / 用户星图」一体化分段切换，切换带滑块平移与淡入淡出
+- ✅ **位置缓动**：组织图与星图在展开/收起时节点与连线逐帧插值（先加速后减速），不再瞬间重排
+- ✅ **组织图重绘**：连接线改为按节点几何中心绘制的 SVG 路径，修复单子节点连线错位
+- ✅ **进入组织**：右键学校/年级/班级免密进入对应层级管理员，严格层级匹配、不向上回退；顶部常驻「退出模拟」一键恢复
+- ✅ **冒充审计**：新增 `admin_impersonation_logs` 表，记录操作人 / 目标 / 节点 / IP / UA，写日志失败即拒绝放行
+- ✅ **学生节点管理**：星图中学生节点支持封禁/启用、查看详情、编辑资料、重置密码
+- 🐛 **整页刷新被踢回登录页**：修复 SSR 阶段内部请求无法携带会话 Cookie 导致的误重定向
+
+### v0.3.2
 
 - ✅ **外部开放 API（v1）**：新增物理隔离于内部接口的 `/api/v1/**` 端点，支持第三方通过 `api_token` 对学校/年级/班级级业务数据做增删改查
 - ✅ **凭证体系**：主库新增 `api_tokens` / `api_audit_logs` 表、各校分库新增 `api_idempotency` 表；token 以 `sha256` 哈希存储，明文仅签发时可见一次

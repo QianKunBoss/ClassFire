@@ -78,7 +78,7 @@ export default defineEventHandler(async (event) => {
     .where(
       and(
         eq(scoreLogs.userId, targetId),
-        sql`datetime(${scoreLogs.createdAt}) >= ${startStr}`,
+        sql`${scoreLogs.createdAt} >= ${startStr}`,
       ),
     )
     .orderBy(asc(scoreLogs.createdAt))

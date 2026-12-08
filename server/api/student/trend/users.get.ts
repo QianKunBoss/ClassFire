@@ -77,7 +77,7 @@ export default defineEventHandler(async (event) => {
     .leftJoin(users, eq(scoreLogs.userId, users.id))
     .where(
       and(
-        sql`datetime(${scoreLogs.createdAt}) >= ${startStr}`,
+        sql`${scoreLogs.createdAt} >= ${startStr}`,
         eq(users.classId, classId),
       ),
     )

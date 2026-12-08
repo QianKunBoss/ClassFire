@@ -1,12 +1,12 @@
 import { eq, sql } from 'drizzle-orm'
 import { schools, admins, applications, announcements } from '../../database/schema'
-import { useMainDb } from '../../database/db'
+import { useMainDb, dropSchoolDatabase } from '../../database/db'
 import { requireSuperAdmin, verifyAdminPassword } from '../../utils/auth'
 import { getHeader, getQuery } from 'h3'
 
 // DELETE /api/schools/[id] — 删除学校（超级管理员，需二次密码确认）
-//   ?deleteData=1  → 同时物理删除该校数据库文件 data/schools/{id}.db（用户/班级/年级/积分全部清除）
-//   ?deleteData=0  → 仅删除主库学校记录，保留数据文件（可恢复，默认）
+//   ?deleteData=1  → 同时删除该校 PostgreSQL 数据库（用户/班级/年级/积分全部清除）
+//   ?deleteData=0  → 仅删除主库学校记录，保留数据库（可恢复，默认）
 //   密码通过 x-confirm-password 头传递（与 grades/classes/users 删除保持一致）
 export default defineEventHandler(async (event) => {
   const admin = await requireSuperAdmin(event)
@@ -36,15 +36,13 @@ export default defineEventHandler(async (event) => {
     throw createError({ statusCode: 404, message: '学校不存在' })
   }
 
-  // 包括所有数据：物理删除该校数据库文件
+  // 包括所有数据：删除该校数据库
   if (deleteData) {
-    const dbPath = `data/schools/${id}.db`
     try {
-      const fs = await import('fs')
-      if (fs.existsSync(dbPath)) fs.unlinkSync(dbPath)
-    } catch (_) {
-      // 文件删除失败不阻断主库记录删除，仅记录告警
-      console.warn(`[ClassFire] 删除学校 ${id} 的数据文件失败：${dbPath}`)
+      await dropSchoolDatabase(id)
+    } catch (e: any) {
+      // 删除失败不阻断主库记录删除，仅记录告警
+      console.warn(`[ClassFire] 删除学校 ${id} 的数据库失败：`, e?.message || e)
     }
   }
 

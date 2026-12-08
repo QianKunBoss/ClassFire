@@ -120,7 +120,7 @@ export default defineApiV1Handler(async (event) => {
       LEFT JOIN classes c ON u.class_id = c.id
       LEFT JOIN score_logs sl ON u.id = sl.user_id${dateWhere.length ? ` AND ${dateWhere.join(' AND ')}` : ''}
       ${scopeSql}
-      GROUP BY u.id
+      GROUP BY u.id, c.name
       ORDER BY total_score DESC, u.username ASC
       LIMIT 10`,
     args: [...dateArgs, ...scopeArgs],

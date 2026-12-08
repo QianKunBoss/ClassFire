@@ -79,7 +79,7 @@ export default defineEventHandler(async (event) => {
   }
 
   // ===== 4. 窗口内日志（按学生分组，时间升序） =====
-  const logConditions: any[] = [sql`datetime(${scoreLogs.createdAt}) >= ${startStr}`]
+  const logConditions: any[] = [sql`${scoreLogs.createdAt} >= ${startStr}`]
   if (classId) logConditions.push(eq(users.classId, classId))
   if (gradeId && classIdsInGrade.length > 0) {
     logConditions.push(inArray(users.classId, classIdsInGrade))

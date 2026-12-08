@@ -27,7 +27,7 @@ export default defineEventHandler(async (event) => {
   // 学生只能看自己的记录
   const conditions = [eq(scoreLogs.userId, student.id)]
   if (date) {
-    conditions.push(sql`date(${scoreLogs.createdAt}) = ${date}`)
+    conditions.push(sql`substr(${scoreLogs.createdAt}, 1, 10) = ${date}`)
   }
 
   const whereClause = and(...conditions)

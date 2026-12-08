@@ -48,7 +48,7 @@ export default defineEventHandler(async (event) => {
     conditions.push(inArray(users.classId, classIdsInGrade))
   }
   if (date) {
-    conditions.push(sql`date(${scoreLogs.createdAt}) = ${date}`)
+    conditions.push(sql`substr(${scoreLogs.createdAt}, 1, 10) = ${date}`)
   }
 
   const whereClause = conditions.length > 0 ? and(...conditions) : undefined

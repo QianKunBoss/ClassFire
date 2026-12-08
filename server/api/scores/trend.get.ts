@@ -87,7 +87,7 @@ export default defineEventHandler(async (event) => {
   }
 
   // ===== 5. 拉取窗口内全部日志（时间升序） =====
-  const logConditions: any[] = [sql`datetime(${scoreLogs.createdAt}) >= ${startStr}`]
+  const logConditions: any[] = [sql`${scoreLogs.createdAt} >= ${startStr}`]
   if (userId) logConditions.push(eq(scoreLogs.userId, userId))
   if (classId) logConditions.push(eq(users.classId, classId))
   if (gradeId && classIdsInGrade.length > 0) {

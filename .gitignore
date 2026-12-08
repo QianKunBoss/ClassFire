@@ -69,3 +69,7 @@ CSMS_排行榜每行迷你图预览.html
 /scripts/_*
 # 宣传片专用构建辅助（属于 outputs/ 那条产线，不随产品源码入库）
 /scripts/build-hf.mjs
+
+# 本次迁移的本地缓存 / 生产数据副本（不入库）
+/.npm-cache/
+/.migrate-src/

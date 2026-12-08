@@ -1,310 +1,35 @@
-import { eq } from 'drizzle-orm'
-import { getMainRawClient } from './db'
-import { useMainDb } from './db'
-import { admins, schools } from './schema.main'
+import { and, eq, isNull } from 'drizzle-orm'
+import { ensureMainSchema, getMainRawClient, useMainDb } from './db'
+import { admins } from './schema.main'
 import bcrypt from 'bcryptjs'
 
 /**
- * 初始化主库表结构（如果尚未创建）
- * 使用原始 SQL（libsql 不支持多语句 exec，逐条执行）
+ * 初始化主库（PostgreSQL）。
+ * 建表由 ensureMainSchema() 幂等完成；这里只做种子数据与数据修补。
  */
 export async function initDatabase() {
+  await ensureMainSchema()
+
   const client = getMainRawClient()
-
-  // 确保 PRAGMA 正确设置（getMainClient 中未 await，这里显式 await）
-  await client.execute('PRAGMA journal_mode = WAL')
-  await client.execute('PRAGMA foreign_keys = ON')
-
-  // ===== 1. 创建主库表 =====
-  const createStatements = [
-    `CREATE TABLE IF NOT EXISTS schools (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      name TEXT NOT NULL,
-      disabled INTEGER NOT NULL DEFAULT 0,
-      created_at TEXT NOT NULL DEFAULT (datetime('now')),
-      UNIQUE(name)
-    )`,
-    `CREATE TABLE IF NOT EXISTS admins (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      username TEXT NOT NULL,
-      password_hash TEXT NOT NULL,
-      role TEXT NOT NULL DEFAULT 'school_admin',
-      school_id INTEGER REFERENCES schools(id) ON DELETE CASCADE,
-      grade_id INTEGER,
-      class_id INTEGER,
-      api_token TEXT,
-      must_change_password INTEGER NOT NULL DEFAULT 0,
-      disabled INTEGER NOT NULL DEFAULT 0,
-      created_at TEXT NOT NULL DEFAULT (datetime('now')),
-      last_login TEXT
-    )`,
-    `CREATE TABLE IF NOT EXISTS applications (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      school_name TEXT NOT NULL,
-      grade_name TEXT,
-      class_name TEXT,
-      applicant_name TEXT NOT NULL,
-      contact_phone TEXT,
-      contact_email TEXT,
-      reason TEXT,
-      status TEXT NOT NULL DEFAULT 'pending',
-      review_note TEXT,
-      reviewed_by INTEGER REFERENCES admins(id),
-      reviewed_at TEXT,
-      created_school_id INTEGER REFERENCES schools(id),
-      created_admin_id INTEGER REFERENCES admins(id),
-      created_at TEXT NOT NULL DEFAULT (datetime('now'))
-    )`,
-    `CREATE TABLE IF NOT EXISTS third_party_apis (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      api_name TEXT NOT NULL,
-      api_url TEXT NOT NULL,
-      created_at TEXT NOT NULL DEFAULT (datetime('now'))
-    )`,
-    `CREATE TABLE IF NOT EXISTS announcements (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      title TEXT NOT NULL,
-      content TEXT NOT NULL,
-      type TEXT NOT NULL DEFAULT 'info',
-      active INTEGER NOT NULL DEFAULT 1,
-      created_by INTEGER REFERENCES admins(id),
-      created_at TEXT NOT NULL DEFAULT (datetime('now')),
-      updated_at TEXT
-    )`,
-    `CREATE TABLE IF NOT EXISTS system_settings (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      setting_key TEXT NOT NULL UNIQUE,
-      setting_value TEXT,
-      description TEXT,
-      updated_at TEXT
-    )`,
-    `CREATE TABLE IF NOT EXISTS mail_services (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      name TEXT NOT NULL,
-      provider TEXT NOT NULL DEFAULT 'custom',
-      host TEXT NOT NULL,
-      port INTEGER NOT NULL DEFAULT 587,
-      secure TEXT NOT NULL DEFAULT 'tls',
-      username TEXT NOT NULL DEFAULT '',
-      password TEXT NOT NULL DEFAULT '',
-      from_name TEXT NOT NULL DEFAULT '',
-      from_address TEXT NOT NULL DEFAULT '',
-      priority INTEGER NOT NULL DEFAULT 0,
-      enabled INTEGER NOT NULL DEFAULT 1,
-      created_at TEXT NOT NULL DEFAULT (datetime('now')),
-      updated_at TEXT
-    )`,
-    `CREATE TABLE IF NOT EXISTS mail_templates (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      slug TEXT NOT NULL UNIQUE,
-      name TEXT NOT NULL,
-      subject TEXT NOT NULL DEFAULT '',
-      body_html TEXT NOT NULL DEFAULT '',
-      variables TEXT NOT NULL DEFAULT '[]',
-      created_at TEXT NOT NULL DEFAULT (datetime('now')),
-      updated_at TEXT
-    )`,
-    // ===== 外部开放 API：凭证表 =====
-    // token_hash 唯一索引是鉴权走索引精确查找的前提，不可去掉
-    `CREATE TABLE IF NOT EXISTS api_tokens (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      name TEXT NOT NULL,
-      token_prefix TEXT NOT NULL,
-      token_hash TEXT NOT NULL UNIQUE,
-      school_id INTEGER NOT NULL REFERENCES schools(id) ON DELETE CASCADE,
-      scope_type TEXT NOT NULL,
-      scope_grade_id INTEGER,
-      scope_class_id INTEGER,
-      scopes TEXT NOT NULL DEFAULT '[]',
-      created_by_admin_id INTEGER REFERENCES admins(id) ON DELETE SET NULL,
-      created_by_role TEXT NOT NULL,
-      disabled INTEGER NOT NULL DEFAULT 0,
-      expires_at TEXT,
-      last_used_at TEXT,
-      last_used_ip TEXT,
-      call_count INTEGER NOT NULL DEFAULT 0,
-      created_at TEXT NOT NULL DEFAULT (datetime('now'))
-    )`,
-    `CREATE INDEX IF NOT EXISTS api_tokens_school_idx ON api_tokens(school_id)`,
-    // ===== 外部开放 API：调用审计 =====
-    // token_id 不设 FK：鉴权失败时为 null，且 token 吊销后历史记录仍需保留
-    `CREATE TABLE IF NOT EXISTS api_audit_logs (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      token_id INTEGER,
-      token_prefix TEXT,
-      school_id INTEGER,
-      method TEXT NOT NULL,
-      path TEXT NOT NULL,
-      status_code INTEGER NOT NULL,
-      latency_ms INTEGER NOT NULL DEFAULT 0,
-      ip TEXT,
-      user_agent TEXT,
-      request_id TEXT NOT NULL DEFAULT '',
-      error_message TEXT,
-      created_at TEXT NOT NULL DEFAULT (datetime('now'))
-    )`,
-    `CREATE INDEX IF NOT EXISTS api_audit_logs_token_idx ON api_audit_logs(token_id, created_at)`,
-    `CREATE INDEX IF NOT EXISTS api_audit_logs_created_idx ON api_audit_logs(created_at)`,
-
-    // 超管免密进入组织的审计日志（可追溯「谁以谁的身份操作过」）
-    `CREATE TABLE IF NOT EXISTS admin_impersonation_logs (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      action TEXT NOT NULL,
-      actor_id INTEGER NOT NULL,
-      actor_name TEXT NOT NULL,
-      target_id INTEGER,
-      target_name TEXT,
-      school_id INTEGER,
-      school_name TEXT,
-      node_kind TEXT,
-      node_name TEXT,
-      bypassed_security INTEGER NOT NULL DEFAULT 0,
-      ip TEXT,
-      user_agent TEXT,
-      created_at TEXT NOT NULL DEFAULT (datetime('now'))
-    )`,
-    `CREATE INDEX IF NOT EXISTS imp_logs_created_idx ON admin_impersonation_logs(created_at)`,
-    `CREATE INDEX IF NOT EXISTS imp_logs_actor_idx ON admin_impersonation_logs(actor_id, created_at)`,
-  ]
-
-  for (const sql of createStatements) {
-    await client.execute(sql)
-  }
-
-  // ===== 2. 迁移：检查 admins 表是否有旧的全局 UNIQUE(username) 约束 =====
-  // 旧版 v0.2.5 的 admins 表有 username TEXT NOT NULL UNIQUE（全局唯一）
-  // 新版 v0.3.0 需要 (username, school_id) 联合唯一
-  // SQLite 不允许 DROP 自动索引，必须重建表
-  const oldIndex = await client.execute(
-    "SELECT name FROM sqlite_master WHERE type='index' AND name='sqlite_autoindex_admins_1' AND tbl_name='admins'"
-  )
-
-  if (oldIndex.rows.length > 0) {
-    console.log('[ClassFire] 检测到旧版 admins 表结构（username 全局唯一），开始迁移...')
-
-    // 关闭 FK 检查（重建表期间）
-    await client.execute('PRAGMA foreign_keys = OFF')
-
-    // 1. 创建新表（无 UNIQUE(username)，正确的列定义）
-    await client.execute(`CREATE TABLE admins_new (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      username TEXT NOT NULL,
-      password_hash TEXT NOT NULL,
-      role TEXT NOT NULL DEFAULT 'school_admin',
-      school_id INTEGER REFERENCES schools(id) ON DELETE CASCADE,
-      grade_id INTEGER,
-      class_id INTEGER,
-      api_token TEXT,
-      must_change_password INTEGER NOT NULL DEFAULT 0,
-      disabled INTEGER NOT NULL DEFAULT 0,
-      email TEXT,
-      email_bound_at TEXT,
-      created_at TEXT NOT NULL DEFAULT (datetime('now')),
-      last_login TEXT
-    )`)
-
-    // 2. 复制数据（旧表无 must_change_password 列，默认 0）
-    const oldColumns = await client.execute("PRAGMA table_info(admins)")
-    const hasMustChange = oldColumns.rows.some((r: any) => r.name === 'must_change_password')
-    if (hasMustChange) {
-      await client.execute(`INSERT INTO admins_new (id, username, password_hash, role, school_id, grade_id, class_id, api_token, must_change_password, created_at, last_login)
-        SELECT id, username, password_hash, role, school_id, grade_id, class_id, api_token, must_change_password, created_at, last_login FROM admins`)
-    } else {
-      await client.execute(`INSERT INTO admins_new (id, username, password_hash, role, school_id, grade_id, class_id, api_token, must_change_password, created_at, last_login)
-        SELECT id, username, password_hash, role, school_id, grade_id, class_id, api_token, 0, created_at, last_login FROM admins`)
-    }
-
-    // 3. 删除旧表
-    await client.execute('DROP TABLE admins')
-
-    // 4. 重命名新表
-    await client.execute('ALTER TABLE admins_new RENAME TO admins')
-
-    // 5. 创建联合唯一索引
-    await client.execute(`CREATE UNIQUE INDEX IF NOT EXISTS admins_username_school_unq ON admins(username, school_id)`)
-    await client.execute(`CREATE UNIQUE INDEX IF NOT EXISTS admins_email_unq ON admins(email)`)
-
-    // 重新打开 FK 检查
-    await client.execute('PRAGMA foreign_keys = ON')
-
-    console.log('[ClassFire] admins 表迁移完成：username 全局唯一 → (username, school_id) 联合唯一')
-  } else {
-    // 表已是新结构，确保联合唯一索引存在
-    await client.execute(`CREATE UNIQUE INDEX IF NOT EXISTS admins_username_school_unq ON admins(username, school_id)`)
-    // 确保 must_change_password 列存在（旧库升级）
-    const columns = await client.execute(`PRAGMA table_info(admins)`)
-    const hasCol = (columns.rows as any[]).some((r: any) => r.name === 'must_change_password')
-    if (!hasCol) {
-      await client.execute(`ALTER TABLE admins ADD COLUMN must_change_password INTEGER NOT NULL DEFAULT 0`)
-      console.log('[ClassFire] admins 表已添加 must_change_password 列')
-    }
-    // 确保 disabled 列存在（v0.3.0 新增）
-    const hasDisabledAdmin = (columns.rows as any[]).some((r: any) => r.name === 'disabled')
-    if (!hasDisabledAdmin) {
-      await client.execute(`ALTER TABLE admins ADD COLUMN disabled INTEGER NOT NULL DEFAULT 0`)
-      console.log('[ClassFire] admins 表已添加 disabled 列')
-    }
-    // 确保 email / email_bound_at 列存在（v0.4.0 新增，用于邮箱登录 / 找回密码）
-    const hasEmailCol = (columns.rows as any[]).some((r: any) => r.name === 'email')
-    if (!hasEmailCol) {
-      await client.execute(`ALTER TABLE admins ADD COLUMN email TEXT`)
-      await client.execute(`ALTER TABLE admins ADD COLUMN email_bound_at TEXT`)
-      await client.execute(`CREATE UNIQUE INDEX IF NOT EXISTS admins_email_unq ON admins(email)`)
-      console.log('[ClassFire] admins 表已添加 email / email_bound_at 列')
-    }
-  }
-
-  // ===== 3.5. 迁移 schools 表，添加 disabled 字段 =====
-  const schoolsColumns = await client.execute(`PRAGMA table_info(schools)`)
-  const hasSchoolDisabled = (schoolsColumns.rows as any[]).some((r: any) => r.name === 'disabled')
-  if (!hasSchoolDisabled) {
-    await client.execute(`ALTER TABLE schools ADD COLUMN disabled INTEGER NOT NULL DEFAULT 0`)
-    console.log('[ClassFire] schools 表已添加 disabled 列')
-  }
-
-  // ===== 3.6. 迁移 applications 表，添加 school_deleted 字段 =====
-  // 学校被删除后，原审核通过的申请需保留「已删除」标记，用于在「入驻申请」页展示黄色标签
-  const appsColumns = await client.execute(`PRAGMA table_info(applications)`)
-  const hasSchoolDeleted = (appsColumns.rows as any[]).some((r: any) => r.name === 'school_deleted')
-  if (!hasSchoolDeleted) {
-    await client.execute(`ALTER TABLE applications ADD COLUMN school_deleted INTEGER NOT NULL DEFAULT 0`)
-    console.log('[ClassFire] applications 表已添加 school_deleted 列')
-  }
-  // ===== 3.7. 迁移 applications 表，添加 deleted_school_id 快照字段 =====
-  // 学校被删除时把原 created_school_id 复制到此列（再置空以绕开 FK），
-  // 以便「入驻申请」页即便学校已删除仍能展示其原始学校 ID。
-  const hasDeletedSchoolId = (appsColumns.rows as any[]).some((r: any) => r.name === 'deleted_school_id')
-  if (!hasDeletedSchoolId) {
-    await client.execute(`ALTER TABLE applications ADD COLUMN deleted_school_id INTEGER`)
-    console.log('[ClassFire] applications 表已添加 deleted_school_id 列')
-  }
-
-  // ===== 3. 插入超级管理员（如果不存在）=====
   const db = useMainDb()
-  // 注意：username 唯一性由 (username, school_id) 联合索引保证
-  // 超级管理员 school_id = NULL
+
+  // ===== 1. 插入超级管理员（如果不存在）=====
   const existingAdmin = await db
     .select({ id: admins.id })
     .from(admins)
-    .where(eq(admins.username, 'admin'))
-    .where(eq(admins.schoolId, null as any))
-    .get()
+    .where(and(eq(admins.username, 'admin'), isNull(admins.schoolId)))
+    .limit(1)
 
-  if (!existingAdmin) {
-    // 检查是否有其他 admin 用户名（可能从旧库迁移过来的）
-    const anyAdmin = await db
-      .select({ id: admins.id, username: admins.username })
-      .from(admins)
-      .get()
-
-    if (!anyAdmin) {
+  if (!existingAdmin.length) {
+    const anyAdmin = await db.select({ id: admins.id }).from(admins).limit(1)
+    if (!anyAdmin.length) {
       const passwordHash = bcrypt.hashSync('admin123', 10)
       await db.insert(admins).values({
         username: 'admin',
         passwordHash,
         role: 'super_admin',
         schoolId: null,
-        // 初始超级管理员使用默认口令，强制首次登录改密（与创建/重置其他账号的语义一致）
+        // 初始超管使用默认口令，强制首次登录改密
         mustChangePassword: 1,
         createdAt: new Date().toISOString(),
       })
@@ -312,9 +37,7 @@ export async function initDatabase() {
     }
   }
 
-  // ===== 3.5. 界面设置默认值（若不存在则插入）=====
-  // 界面设置页（superadmin/settings/appearance、admin/settings）按这 6 个 key 渲染，
-  // 缺行会导致页面上对应设置项直接消失
+  // ===== 2. 界面设置默认值 =====
   const uiDefaults: { key: string; value: string; desc: string }[] = [
     { key: 'system_title', value: 'ClassFire 班级操行分管理系统', desc: '系统标题' },
     { key: 'nav_title', value: 'ClassFire', desc: '导航栏标题' },
@@ -325,13 +48,14 @@ export async function initDatabase() {
   ]
   for (const u of uiDefaults) {
     await client.execute({
-      sql: 'INSERT OR IGNORE INTO system_settings (setting_key, setting_value, description, updated_at) VALUES (?, ?, ?, ?)',
+      sql: `INSERT INTO system_settings (setting_key, setting_value, description, updated_at)
+            VALUES (?, ?, ?, ?) ON CONFLICT (setting_key) DO NOTHING`,
       args: [u.key, u.value, u.desc, new Date().toISOString()],
     })
   }
   console.log('[ClassFire] 界面设置默认值已就绪')
 
-  // ===== 4. 邮件设置默认值（若不存在则插入）=====
+  // ===== 3. 邮件设置默认值 =====
   const emailDefaults: { key: string; value: string; desc: string }[] = [
     { key: 'mail_provider', value: 'custom', desc: '邮件服务提供商' },
     { key: 'mail_smtp_host', value: '', desc: 'SMTP 服务器地址' },
@@ -344,13 +68,14 @@ export async function initDatabase() {
   ]
   for (const e of emailDefaults) {
     await client.execute({
-      sql: 'INSERT OR IGNORE INTO system_settings (setting_key, setting_value, description, updated_at) VALUES (?, ?, ?, ?)',
+      sql: `INSERT INTO system_settings (setting_key, setting_value, description, updated_at)
+            VALUES (?, ?, ?, ?) ON CONFLICT (setting_key) DO NOTHING`,
       args: [e.key, e.value, e.desc, new Date().toISOString()],
     })
   }
   console.log('[ClassFire] 邮件设置默认值已就绪')
 
-  // ===== 4.5. 迁移旧邮件设置 → mail_services 第一条记录（若服务表为空且有旧配置）=====
+  // ===== 4. 旧邮件设置 → mail_services 第一条记录 =====
   const svcCountRows = await client.execute('SELECT COUNT(*) AS c FROM mail_services')
   const svcCount = Number((svcCountRows.rows[0] as any)?.c || 0)
   if (svcCount === 0) {
@@ -392,9 +117,7 @@ export async function initDatabase() {
     }
   }
 
-  // ===== 4.6. 种子化邮件模板（若不存在则插入）=====
-  // 审核通知模板（application_approved / application_rejected）由审核端点按 slug 渲染发送；
-  // application_approved 携带账号凭据，便于申请人直接登录。
+  // ===== 5. 种子化邮件模板 =====
   const verificationCodeTemplate = {
     slug: 'verification_code',
     name: '邮箱验证码',
@@ -444,23 +167,20 @@ export async function initDatabase() {
   const templateDefaults = [verificationCodeTemplate, approvedTemplate, rejectedTemplate]
   for (const t of templateDefaults) {
     await client.execute({
-      sql: 'INSERT OR IGNORE INTO mail_templates (slug, name, subject, body_html, variables, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      sql: `INSERT INTO mail_templates (slug, name, subject, body_html, variables, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (slug) DO NOTHING`,
       args: [t.slug, t.name, t.subject, t.bodyHtml, JSON.stringify(t.variables), new Date().toISOString(), new Date().toISOString()],
     })
   }
   console.log('[ClassFire] 邮件模板已就绪')
 
-  // ===== 4.7. 升级旧版「入驻申请通过通知」模板 =====
-  // 初版模板不含账号密码字段；若存量模板仍为初版（subject 一致且正文无 {{username}}），
-  // 则升级为正文含凭据的新版，避免覆盖管理员已自定义的模板内容。
+  // ===== 6. 升级旧版「入驻申请通过通知」模板 =====
   {
     const oldApproved = await client.execute({
       sql: 'SELECT id, subject, body_html FROM mail_templates WHERE slug = ?',
       args: ['application_approved'],
     })
     const oldRow = (oldApproved.rows as any[])[0]
-    // 兼容产品改名前的存量值：产品名由 CSMS 改为 ClassFire 后，
-    // 旧库中该模板的主题仍是「【CSMS】…」，只比对新值会让本升级分支永远不触发。
     const stockSubjects = [
       '【ClassFire】您的入驻申请已通过',
       '【CSMS】您的入驻申请已通过',
@@ -480,9 +200,7 @@ export async function initDatabase() {
     }
   }
 
-  // ===== 4.9. 升级「入驻申请通过通知」模板，附带学校 ID =====
-  // 仅当现有模板尚未包含 {{schoolId}} 时，补充 schoolId 变量并在页脚前插入学校 ID 行；
-  // 若管理员已自定义页脚文本，则仅补充变量，避免覆盖其排版。
+  // ===== 7. 升级「入驻申请通过通知」模板，附带学校 ID =====
   {
     const tplRows = await client.execute({
       sql: 'SELECT id, variables, body_html FROM mail_templates WHERE slug = ?',
