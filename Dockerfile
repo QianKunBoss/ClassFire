@@ -1,7 +1,7 @@
 # ============================
-# ClassFire v0.3.0 - Multi-stage Docker Build
-# Nuxt 3 + @libsql/client + Drizzle ORM
-# No native C++ compilation needed!
+# ClassFire v0.3.3 - Multi-stage Docker Build
+# Nuxt 4 + Vue 3 + Drizzle ORM (pg-core) + PostgreSQL
+# 所有依赖均为纯 JS，无需 C++ 编译工具链
 # ============================
 
 # ---- Stage 1: Build ----
@@ -30,14 +30,13 @@ WORKDIR /app
 COPY package.json package-lock.json ./
 
 # Install only production dependencies
-# @libsql/client is pure JS (WASM) — no C++ build tools needed!
+# pg / drizzle-orm are pure JS — no C++ build tools needed!
 RUN npm ci --omit=dev && npm cache clean --force
 
 # Copy built output from builder
 COPY --from=builder /app/.output .output
 
-# Create data directory for SQLite persistence
-RUN mkdir -p /app/data
+# PostgreSQL 连接通过环境变量注入，镜像内不再需要 data/ 目录
 
 # Expose port
 ENV HOST=::
@@ -48,7 +47,7 @@ EXPOSE 3000
 
 # Health check
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s \
-  CMD wget --no-verbose --tries=1 --spider http://localhost:3000/api/settings || exit 1
+  CMD wget --no-verbose --tries=1 --spider http://localhost:3000/api/settings/public || exit 1
 
 # Start Nuxt server
 CMD ["node", ".output/server/index.mjs"]

@@ -19,7 +19,7 @@
 - 🌐 [ClassFire 官网](https://classfire.tianrld.top) — 官方维护网站
 - 📚 [ClassFire 文档站](https://docs.classfire.tianrld.top) — 外部开放 API（v1）、内部 API 等全部接口文档
 - 🚀 [v0.3.3 发布说明](docs/RELEASE-NOTES-v0.3.3.md) — 数据库迁移到 PostgreSQL、组织视图双模式与进入组织审计
-- 🚀 [v0.3.2 发布说明](docs/RELEASE-NOTES-v0.3.2.md) — 完全重构版本的功能全景（全部模块、数据模型、接口规模、安全基线、部署与升级说明）
+- 🚀 [v0.3.3 发布说明](docs/RELEASE-NOTES-v0.3.3.md) — PostgreSQL 迁移与组织视图双模式；旧版见 [v0.3.2](docs/RELEASE-NOTES-v0.3.2.md)（全部模块、数据模型、接口规模、安全基线、部署与升级说明）
 
 ---
 
@@ -229,7 +229,7 @@ v0.3.0 是 ClassFire 的一次**完全重构**，从 PHP + jQuery 的传统架�
 | ---- | ------------------------------------------------------------------------------------- |
 | 框架   | [Nuxt 4](https://nuxt.com/) + [Vue 3](https://vuejs.org/)                             |
 | 语言   | TypeScript                                                                            |
-| 数据库  | SQLite + [Drizzle ORM](https://orm.drizzle.team/)                                     |
+| 数据库  | PostgreSQL + [Drizzle ORM](https://orm.drizzle.team/)（一租户一库）                      |
 | 样式   | Tailwind CSS 4                                                                        |
 | 认证   | Session + BCrypt                                                                      |
 | 图表   | Chart.js                                                                              |
@@ -242,7 +242,8 @@ v0.3.0 是 ClassFire 的一次**完全重构**，从 PHP + jQuery 的传统架�
 
 ### 环境要求
 
-- Node.js >= 18
+- Node.js >= 20（推荐 22+）
+- PostgreSQL >= 13（运行账号需 CREATEDB 权限）
 - npm / pnpm / yarn / bun
 
 ### 安装
@@ -265,141 +266,171 @@ npm run dev
 
 首次启动会自动初始化数据库。
 
-### 生产部署
+### 生产部署（PostgreSQL 版）
 
-ClassFire 提供多种生产部署方式，按需选择：
+> **最短路径**：准备好 PostgreSQL → 配好 `.env` → `npm install && npm run build` → `node --env-file=.env .output/server/index.mjs`。
+> 首次启动会自动建表并写入种子数据，不需要手动执行迁移。
 
-**方式一：直接运行（Node.js）**
+#### 0. 准备 PostgreSQL（≥ 13）
 
-```bash
-# 构建生产版本
-npm run build
-
-# 启动生产服务器（任选其一）
-npm run preview
-# 或直接运行 Nitro 产物
-node .output/server/index.mjs
+```sql
+CREATE USER classfire WITH PASSWORD '请换成强密码';
+CREATE DATABASE classfire OWNER classfire;
+ALTER USER classfire CREATEDB;   -- 新增学校时自动建库，必须要有
 ```
 
-**方式二：PM2 常驻（推荐单机部署）**
+库名规则：主库 `classfire`，每所学校一个 `classfire_school_<schoolId>`。业务表由应用启动时自动创建。
+
+从 v0.3.2 升级的旧数据，先执行 [数据迁移](docs/RELEASE-NOTES-v0.3.3.md)：
+
+```bash
+node --experimental-strip-types scripts/migrate-sqlite-to-pg.mjs /path/to/data
+```
+
+#### 1. 配置环境变量
+
+```bash
+cp .env.example .env
+# 编辑 .env：修改 NUXT_SESSION_PASSWORD 与全部 PG* 变量
+```
+
+必填项：`NUXT_SESSION_PASSWORD`、`PGHOST`、`PGPORT`、`PGUSER`、`PGPASSWORD`、`PGDATABASE`。
+生成会话密钥：`openssl rand -hex 32` 或 `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"`。
+
+::: warning 构建产物不会自动读 .env
+`node .output/server/index.mjs` 不会加载 `.env` 文件。必须用 `node --env-file=.env .output/server/index.mjs`，或在 PM2 / Docker / systemd 中显式注入环境变量。
+:::
+
+#### 2. 方式一：直接运行（Node.js）
+
+```bash
+npm install
+npm run build
+node --env-file=.env .output/server/index.mjs
+```
+
+默认监听 `3000`；可在 `.env` 用 `HOST` / `PORT` 改写。看到下面两行说明启动成功：
+
+```text
+[ClassFire] 主库初始化完成
+[ClassFire][pg] 学校库就绪：成功 N，失败 0
+```
+
+#### 3. 方式二：PM2 常驻（推荐单机）
 
 ```bash
 npm install -g pm2            # 如未安装
 npm run build
+
+# 把 .env 注入 shell 环境，PM2 配置会读取这些变量
+set -a; . ./.env; set +a
 pm2 start ecosystem.config.cjs
-pm2 save                      # 保存进程列表
-pm2 startup                   # 设置开机自启（按提示执行）
+pm2 save
+pm2 startup                   # 设置开机自启（按提示执行生成的命令）
 ```
 
-> ⚠️ `ecosystem.config.cjs` 固定 `instances: 1`（SQLite 不支持多进程并发写入），**请勿**改为 cluster 模式。
+> PostgreSQL 版无本地文件状态，`ecosystem.config.cjs` 默认仍为 1 实例；需要多实例可设 `CLASSFIRE_INSTANCES=2`，但每个进程都会建立自己的连接池，请相应调整 `PG_POOL_MAX`。
 
-**方式三：Docker（推荐，可选 Nginx 反代）**
+#### 4. 方式三：Docker Compose
 
 ```bash
-# 构建并启动（应用 + 可选 Nginx 反向代理）
+# 使用外部 PostgreSQL：.env 里 PGHOST 填真实地址
 docker compose up -d --build
 
-# 仅启动应用（不含 Nginx）
-docker compose up -d --build classfire
+# 或使用 Compose 内置 PostgreSQL（会自动创建库与账号）
+docker compose --profile pg up -d --build
 ```
 
-- 应用默认监听 `3000`，Nginx 监听 `80`（HTTPS 配置见 `deploy/nginx/`）
-- 数据持久化：compose 已挂载 `classfire-data` 卷到容器 `/app/data`
+- 应用监听 `3000`，Nginx（可选）监听 `80`；HTTPS 配置见 `deploy/nginx/`
+- 内置 PG 的数据在 `classfire-pgdata` 卷中，重建容器不会丢
 - 查看日志：`docker compose logs -f classfire`
+- 停止：`docker compose down`（加 `--volumes` 会删库，谨慎）
 
-**方式四：一键部署脚本**
+#### 5. 方式四：一键部署脚本
 
 ```bash
 chmod +x deploy.sh
 ./deploy.sh        # 交互选择 Docker / PM2 / 仅构建
 ```
 
-**方式五：Windows 部署**
+脚本会检查占位密钥与 `PG*` 变量是否配置完整。
 
-> 适用于 Windows Server / 桌面 Windows 单机运行。同样基于 Node.js 生产产物，无需 WSL。
+#### 6. 方式五：Windows 部署
 
-1. **安装 Node.js 22+**（官网 MSI 安装，勾选「Add to PATH」），并安装 PM2（可选）：
-   ```powershell
-   npm install -g pm2
-   ```
-2. **构建并运行**（ PowerShell 示例）：
-   ```powershell
-   # 设置运行期会话密钥（必填，建议随机值；预构建产物也必须用它）
-   $env:NUXT_SESSION_PASSWORD = "你的随机密钥（openssl rand -hex 32 生成）"
-   # 构建
-   npm install
-   npm run build
-   # 直接运行 Nitro 产物
-   node .output/server/index.mjs
-   ```
-   > CMD 写法：`set NUXT_SESSION_PASSWORD=你的密钥` 再 `node .output/server/index.mjs`。  
-   > 若使用**下载包里的预构建 `.output`** 直接 `npm run preview`，同样只需设 `NUXT_SESSION_PASSWORD`（无需重新 build）。
-3. **常驻 + 开机自启（推荐用 PM2）**：
-   ```powershell
-   pm2 start ecosystem.config.cjs
-   pm2 save
-   pm2 startup windows        # 按提示将生成的命令以管理员身份执行，注册为开机服务
-   ```
-4. **放行防火墙**（若需局域网/公网访问，默认端口 `3000`）：
-   ```powershell
-   netsh advfirewall firewall add rule name="ClassFire" dir=in action=allow protocol=TCP localport=3000
-   ```
+```powershell
+npm install -g pm2
+npm install
+npm run build
 
-> ⚠️ Windows 下 `ecosystem.config.cjs` 仍为 `instances: 1`，SQLite 不支持多进程并发写入，**请勿**改 cluster。如需公网域名访问，可在前置 Nginx / Caddy 做反向代理。
+# 逐项设置运行期环境变量（构建产物不会自动读 .env）
+$env:NUXT_SESSION_PASSWORD = "你的随机密钥"
+$env:PGHOST = "127.0.0.1"
+$env:PGPORT = "5432"
+$env:PGUSER = "postgres"
+$env:PGPASSWORD = "你的数据库密码"
+$env:PGDATABASE = "classfire"
 
-**方式六：宝塔面板（BT Panel）部署**
+node .output/server/index.mjs
+```
 
-> 适用于已安装宝塔的 Linux 服务器，兼顾可视化与 Nginx 反代 / SSL。
+常驻：`pm2 start ecosystem.config.cjs` → `pm2 save` → `pm2 startup windows`。
+防火墙：`netsh advfirewall firewall add rule name="ClassFire" dir=in action=allow protocol=TCP localport=3000`。
+如需公网域名访问，前置 Nginx / Caddy 反代即可。
 
-1. **安装运行环境**：宝塔「软件商店」安装 **PM2 管理器**（或「Node.js 版本管理器」）与 **Nginx**。
-2. **上传并构建**：将项目上传至 `/www/wwwroot/classfire`（或宝塔「文件」中新建目录），进入目录执行：
-   ```bash
-   npm install
-   npm run build
-   ```
-3. **启动服务（任选其一）**：
-   - **PM2 管理器**：在宝塔「PM2 管理器」中添加项目，启动文件填 `.output/server/index.mjs`，或命令行 `pm2 start ecosystem.config.cjs`（需先 `pm2 save` 持久化）。
-   - **宝塔「Node 项目」**（较新版本支持）：直接新建 Node 项目，入口选 `.output/server/index.mjs`，运行目录 `/www/wwwroot/classfire`。
-4. **配置反向代理**：宝塔「网站 → 添加站点」（填你的域名）→「反向代理」→ 目标 URL 填 `http://127.0.0.1:3000`，保存。此后通过域名访问 ClassFire。
-5. **HTTPS（可选）**：在站点「SSL」中一键申请 Let's Encrypt 证书并强制 HTTPS。
-6. **数据持久化**：SQLite 数据库位于 `/www/wwwroot/classfire/data/`（主库 + 各校独立库），**备份时直接复制该目录**；迁移服务器时连同 `data/` 一并打包即可。
+#### 7. 方式六：宝塔面板（BT Panel）
 
-> ⚠️ 宝塔 PM2 同样保持单实例运行（`instances: 1`），不要开启多进程；运行期密钥用 `NUXT_SESSION_PASSWORD`（宝塔「环境变量」或 `.env` 文件配置，预构建产物也必须用它）。
+1. 软件商店安装 **PM2 管理器**、**Nginx**，并安装 PostgreSQL（或使用外部 PG）。
+2. 上传项目到 `/www/wwwroot/classfire`，执行 `npm install && npm run build`。
+3. 在 `.env` 中配置 `NUXT_SESSION_PASSWORD` 与全部 `PG*` 变量。
+4. 在 PM2 管理器中添加项目，启动文件填 `.output/server/index.mjs`；**环境变量必须包含所有 PG***。
+5. 站点 → 反向代理 → 目标 `http://127.0.0.1:3000`；SSL 一键申请 Let's Encrypt。
+6. 数据库账号需开启 `CREATEDB`。
 
 ### 环境变量
 
-| 变量                      | 说明                                                                                                                                                                                     | 必填 |
-| ----------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -- |
-| `NUXT_SESSION_PASSWORD` | **运行期**会话签名密钥，推荐用它配置。**任何部署方式（含预构建产物 / `npm run preview` / PM2 / Docker）均实时生效**。生成：`openssl rand -hex 32` 或 `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"` | ✅  |
-| `SESSION_SECRET`        | **构建期**会话密钥备选：仅在 `npm run build` **之前**设置才被烘焙进产物，运行期修改无效。新建构建时可用它替代 `NUXT_SESSION_PASSWORD`                                                                                            | ⚪  |
-| `HOST`                  | 监听地址，默认 `::`（同时监听 IPv4 + IPv6）                                                                                                                                                         | ❌  |
-| `PORT`                  | 监听端口，默认 `3000`                                                                                                                                                                         | ❌  |
-| `NODE_ENV`              | 设为 `production` 以启用生产模式                                                                                                                                                                | ❌  |
+| 变量 | 说明 | 必填 |
+| --- | --- | -- |
+| `NUXT_SESSION_PASSWORD` | **运行期**会话签名密钥，任何部署方式（预构建产物 / preview / PM2 / Docker）都实时生效。至少 32 字符 | ✅ |
+| `PGHOST` | PostgreSQL 地址 | ✅ |
+| `PGPORT` | PostgreSQL 端口，默认 `5432` | ✅ |
+| `PGUSER` | 数据库账号（需 `CREATEDB`） | ✅ |
+| `PGPASSWORD` | 数据库密码 | ✅ |
+| `PGDATABASE` | 主库名，默认 `classfire`；学校库自动派生 | ✅ |
+| `PG_POOL_MAX` | 每库连接池上限，默认 `8` | ⚪ |
+| `HOST` / `PORT` | 监听地址与端口，默认 `::` / `3000` | ⚪ |
+| `NODE_ENV` | `production` | ⚪ |
+| `TZ` | 时区，建议 `Asia/Shanghai` | ⚪ |
+| `SESSION_SECRET` | **构建期**备选密钥，运行期改无效；新构建可用它替代 `NUXT_SESSION_PASSWORD` | ⚪ |
 
-> ⚠️ **预构建产物（如从 Release / 下载包获取的 `.output`）必须用 `NUXT_SESSION_PASSWORD`**，因为 `SESSION_SECRET` 在构建时就已经固定、运行期改不动。  
-> 配置模板见 `.env.example` / `.env.production`；`deploy.sh` 会自动从 `.env.production` 复制为 `.env`。`.env` 含密钥，已在 `.gitignore` 中忽略，**请勿提交**。
+> 配置模板见 `.env.example`（已纳入版本库）；`deploy.sh` 会从它复制为 `.env`。`.env` 含密钥，已被 `.gitignore` 忽略，**禁止提交**。
 
 ### 数据持久化与备份
 
-- SQLite 数据库位于 `data/`：主库 `data/classfire.db`，各校独立库 `data/schools/{id}.db`，**必须持久化保存**。
-- Docker 部署：通过 `docker-compose.yml` 的 `classfire-data` 卷挂载，数据不随容器销毁丢失。
-- 原生 / PM2 部署：确保 `data/` 目录不被删除，直接复制 `.db` 文件即可完成备份。
+数据全部在 PostgreSQL，不再是 `data/*.db` 文件：
+
+```bash
+# 主库
+pg_dump -h $PGHOST -p $PGPORT -U $PGUSER -Fc $PGDATABASE > backup/classfire.dump
+
+# 所有学校库
+psql -h $PGHOST -p $PGPORT -U $PGUSER -d $PGDATABASE -tAc "SELECT id FROM schools" |
+  while read sid; do
+    pg_dump -h $PGHOST -p $PGPORT -U $PGUSER -Fc "${PGDATABASE}_school_${sid}" > "backup/school_${sid}.dump"
+  done
+```
+
+也可以在系统管理界面用「整机备份」导出 JSON 逻辑 dump。恢复见 [部署指南](docs/RELEASE-NOTES-v0.3.3.md#3-升级步骤)。
 
 ### 数据库操作
 
+v0.3.3 的表结构由 `server/database/ddl.ts` 在启动时幂等创建，**正常升级不需要手动迁移**：
+
 ```bash
-# 生成数据库迁移
-npm run db:generate
-
-# 执行迁移
-npm run db:migrate
-
-# 推送 schema 到数据库
-npm run db:push
-
-# 启动 Drizzle Studio（数据库可视化管理）
-npm run db:studio
+npm run db:generate   # 如需生成 drizzle 迁移文件
+npm run db:studio     # 打开 Drizzle Studio 浏览数据
 ```
+
+> 旧版 SQLite 数据请用 `scripts/migrate-sqlite-to-pg.mjs` 迁移，不要依赖 `npm run db:migrate`。
 
 ---
 
@@ -499,7 +530,7 @@ ClassFire/
 ├── tailwind.config.ts            # Tailwind 配置
 ├── Dockerfile                    # 多阶段 Docker 构建（node:22-alpine）
 ├── docker-compose.yml            # Docker Compose 编排（应用 + 可选 Nginx 反代）
-├── ecosystem.config.cjs          # PM2 进程配置（单实例 fork，适配 SQLite）
+├── ecosystem.config.cjs          # PM2 进程配置（PG 版，可多实例）
 ├── deploy.sh                     # 一键部署脚本（Docker / PM2 / 仅构建）
 ├── deploy/                       # 部署相关配置
 │   └── nginx/                    # Nginx 反向代理配置（含 HTTPS 示例）
@@ -562,16 +593,16 @@ ClassFire/
 ## ❓ 常见问题
 
 **Q: 如何重置管理员密码？**  
-A: 管理员可在登录页通过「忘记密码」用邮箱验证码自助重置；超级管理员也可在「用户管理 → 管理员」中重置他人密码。若超级管理员自身密码遗忘，需手动修改 `data/classfire.db`。
+A: 管理员可在登录页通过「忘记密码」用邮箱验证码自助重置；超级管理员也可在「用户管理 → 管理员」中重置他人密码。若超级管理员自身密码遗忘，用 bcrypt 生成新哈希后在 PostgreSQL 主库执行 `UPDATE admins SET password_hash='<哈希>', must_change_password=1 WHERE username='admin' AND school_id IS NULL;`。
 
 **Q: 数据如何备份？**  
-A: SQLite 数据库文件位于项目根目录 `data/` 下（主库 `data/classfire.db`，各校独立库 `data/schools/{id}.db`），直接复制对应 `.db` 文件即可备份。注意 `data/` 已在 `.gitignore` 中忽略，不会进入版本库。
+A: 数据在 PostgreSQL 中：主库 `classfire` + 每校一个 `classfire_school_<id>`。用 `pg_dump -Fc` 逐库导出（命令见上方「数据持久化与备份」），或在系统管理界面导出 JSON 逻辑 dump。
 
 **Q: 支持 MySQL 吗？**  
-A: v0.3.0 当前仅支持 SQLite。后续版本可能会增加 MySQL 支持。
+A: v0.3.3 仅支持 PostgreSQL（≥ 13）。旧版 SQLite 数据需用 `scripts/migrate-sqlite-to-pg.mjs` 迁移。
 
 **Q: 如何升级到新版本？**  
-A: 拉取最新代码后，运行 `npm install` 更新依赖，然后运行 `npm run db:migrate` 执行数据库迁移。
+A: 拉取最新代码 → `npm install` → `npm run build` → 用新的运行期环境变量启动。表结构由 `server/database/ddl.ts` 在启动时幂等创建，通常不需要手动执行迁移。
 
 ---
 

@@ -1,30 +1,39 @@
 #!/bin/bash
 # ===========================================
-# ClassFire v0.3.0 - 一键部署脚本
+# ClassFire v0.3.3 - 一键部署脚本（PostgreSQL 版）
 # 支持 Docker 和 PM2 两种方式
 # ===========================================
 
 set -e
 
 echo "========================================"
-echo "  ClassFire v0.3.0 部署脚本"
+echo "  ClassFire v0.3.3 部署脚本（PostgreSQL）"
 echo "========================================"
 
 # 检查 .env 文件
 if [ ! -f .env ]; then
     echo "⚠️  未找到 .env 文件，从模板创建..."
-    cp .env.production .env
+    cp .env.example .env
     echo "📝 请编辑 .env 修改 NUXT_SESSION_PASSWORD！"
     echo "   生成密钥: openssl rand -base64 32"
     exit 1
 fi
 
-# 检查 NUXT_SESSION_PASSWORD 是否修改（占位值含 change-this 即视为未改）
-if grep -q "change-this" .env; then
-    echo "⚠️  NUXT_SESSION_PASSWORD 还是默认值，请先修改！"
-    echo "   生成密钥: openssl rand -base64 32"
+# 检查占位值是否修改（密钥 / 数据库密码）
+if grep -qE "change-this|change-me" .env; then
+    echo "⚠️  .env 里还有占位值（NUXT_SESSION_PASSWORD 或 PGPASSWORD），请先修改！"
+    echo "   会话密钥: openssl rand -hex 32"
+    echo "   数据库密码: 填写实际的 PostgreSQL 账号密码"
     exit 1
 fi
+
+# 校验必填的 PG 变量
+for key in PGHOST PGPORT PGUSER PGPASSWORD PGDATABASE; do
+    if ! grep -q "^${key}=" .env; then
+        echo "❌ .env 缺少必填项 ${key}，请从 .env.example 复制完整模板"
+        exit 1
+    fi
+done
 
 # 选择部署方式
 echo ""
@@ -63,7 +72,8 @@ case $DEPLOY_MODE in
         echo "   访问: http://localhost"
         echo "   查看日志: docker compose logs -f"
         echo "   停止服务: docker compose down"
-        echo "   数据备份: docker run --rm -v classfire-data:/data -v $(pwd):/backup alpine cp /data/classfire.db /backup/"
+        echo "   数据备份: pg_dump -h \$PGHOST -p \$PGPORT -U \$PGUSER -Fc \$PGDATABASE > backup/classfire.dump"
+        echo "   若使用内置 PG：docker compose --profile pg up -d --build"
         ;;
     
     2)
@@ -87,8 +97,11 @@ case $DEPLOY_MODE in
         npm install --production=false
         npm run build
         
-        # 启动
+        # 启动（把 .env 注入 shell 环境，PM2 配置会读取这些变量）
         echo "🚀 启动 PM2..."
+        set -a
+        . ./.env
+        set +a
         pm2 start ecosystem.config.cjs
         
         # 保存 PM2 进程列表

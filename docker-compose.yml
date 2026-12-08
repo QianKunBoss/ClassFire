@@ -1,6 +1,29 @@
-version: '3.8'
+# ClassFire v0.3.3 — Docker Compose（PostgreSQL 版）
+# 使用外部 PostgreSQL：配置 .env 里的 PG* 后直接 docker compose up -d --build
+# 使用内置 PostgreSQL：docker compose --profile pg up -d --build
 
 services:
+  # 可选的内置 PostgreSQL（仅 --profile pg 时启动）
+  postgres:
+    image: postgres:16-alpine
+    container_name: classfire-postgres
+    profiles: ["pg"]
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${PGUSER:-classfire}
+      POSTGRES_PASSWORD: ${PGPASSWORD:-change-me}
+      POSTGRES_DB: ${PGDATABASE:-classfire}
+      TZ: ${TZ:-Asia/Shanghai}
+    volumes:
+      - classfire-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${PGUSER:-classfire} -d ${PGDATABASE:-classfire}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks:
+      - classfire-network
+
   classfire:
     build:
       context: .
@@ -8,37 +31,42 @@ services:
     container_name: classfire-app
     restart: unless-stopped
     ports:
-      - "3000:3000"      # IPv4
-      - "[::]:3000:3000"  # IPv6
+      - "3000:3000"
+      - "[::]:3000:3000"
     volumes:
-      # SQLite 数据持久化（关键！）
-      - classfire-data:/app/data
-      # 日志持久化
       - classfire-logs:/app/logs
     environment:
-      - NODE_ENV=production
-      - SESSION_SECRET=${SESSION_SECRET:-change-this-to-a-random-secret}
-      - HOST=::
-      - PORT=3000
+      NODE_ENV: production
+      TZ: ${TZ:-Asia/Shanghai}
+      HOST: "::"
+      PORT: 3000
+      NUXT_SESSION_PASSWORD: ${NUXT_SESSION_PASSWORD:?请先在 .env 设置 NUXT_SESSION_PASSWORD}
+      PGHOST: ${PGHOST:-postgres}
+      PGPORT: ${PGPORT:-5432}
+      PGUSER: ${PGUSER:-classfire}
+      PGPASSWORD: ${PGPASSWORD:?请先在 .env 设置 PGPASSWORD}
+      PGDATABASE: ${PGDATABASE:-classfire}
+      PG_POOL_MAX: ${PG_POOL_MAX:-8}
     healthcheck:
-      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:3000/api/settings"]
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:3000/api/settings/public"]
       interval: 30s
       timeout: 5s
       retries: 3
-      start_period: 10s
+      start_period: 15s
+    networks:
+      - classfire-network
 
-  # Nginx 反向代理（可选，推荐用于生产环境）
+  # Nginx 反向代理（可选，推荐生产使用）
   nginx:
     image: nginx:alpine
     container_name: classfire-nginx
     restart: unless-stopped
     ports:
-      - "80:80"           # IPv4
-      - "[::]:80:80"      # IPv6
+      - "80:80"
+      - "[::]:80:80"
     volumes:
       - ./deploy/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
       - ./deploy/nginx/conf.d:/etc/nginx/conf.d:ro
-      # HTTPS 证书目录（如果需要）
       # - ./deploy/nginx/certs:/etc/nginx/certs:ro
     depends_on:
       classfire:
@@ -47,7 +75,7 @@ services:
       - classfire-network
 
 volumes:
-  classfire-data:
+  classfire-pgdata:
     driver: local
   classfire-logs:
     driver: local
@@ -58,6 +86,5 @@ networks:
     enable_ipv6: true
     ipam:
       config:
-        # 注意：subnet 必须是合法十六进制 IPv6 网段（旧值 fd00:csms::/64 含非十六进制字符，
-        # Docker 解析会直接失败）
+        # 必须是合法十六进制 IPv6 网段（旧值 fd00:csms::/64 含非十六进制字符）
         - subnet: "fd00:ca1f::/64"
